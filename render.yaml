@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: duo-dan-relay
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: RELAY_KEY
+        sync: false
