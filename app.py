@@ -85,10 +85,71 @@ async def proxy_ws(req):
     return ws_server
 
 
+TUNNEL_ALLOW = {h.strip() for h in os.environ.get(
+    "TUNNEL_ALLOW", "gemini.google.com").split(",") if h.strip()}
+
+
+async def proxy_tunnel(req):
+    """原始 TCP 隧道（WSS 承载）：本地 CONNECT 代理经此拨白名单 host:443，
+    TLS 端到端不破。给 VM 出口被掐域名的上游用（如 gemini.google.com）。"""
+    if not authorized(req):
+        return web.Response(status=401, text="unauthorized")
+    host = req.query.get("host", "")
+    try:
+        port = int(req.query.get("port", "443"))
+    except ValueError:
+        return web.Response(status=400, text="bad port")
+    if host not in TUNNEL_ALLOW or port != 443:
+        return web.Response(status=403, text="host not allowed")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=0)
+    await ws.prepare(req)
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=20)
+    except Exception as e:
+        await ws.close(code=1011, message=str(e)[:100].encode())
+        return ws
+
+    async def ws_to_tcp():
+        try:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    writer.write(msg.data)
+                    await writer.drain()
+                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def tcp_to_ws():
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                await ws.send_bytes(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+    await asyncio.gather(ws_to_tcp(), tcp_to_ws(), return_exceptions=True)
+    return ws
+
+
 app = web.Application(client_max_size=64 * 1024 * 1024)
 app.router.add_get("/healthz", health)
 app.router.add_route("*", "/muse/{path:.*}", proxy_http)
 app.router.add_get("/noise", proxy_ws)
+app.router.add_get("/tunnel", proxy_tunnel)
 
 # ---- phone broker (/phone/*) merged from app_phone.py ----
 QUEUE = []          # [{id, memberKey, title, instruction, timeoutSecs, status, executorId, claimedAt, lastHeartbeat}]
