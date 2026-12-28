@@ -86,7 +86,7 @@ async def proxy_ws(req):
 
 
 TUNNEL_ALLOW = {h.strip() for h in os.environ.get(
-    "TUNNEL_ALLOW", "gemini.google.com").split(",") if h.strip()}
+    "TUNNEL_ALLOW", "gemini.google.com,claude.ai").split(",") if h.strip()}
 
 
 async def proxy_tunnel(req):
