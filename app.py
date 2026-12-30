@@ -280,5 +280,122 @@ app.router.add_post("/phone/fail", lambda r: finish(r, "fail"))
 app.router.add_get("/phone/pull", pull)
 app.router.add_post("/phone/ack", ack)
 
+# ---- phone puppet direct relay (/puppet/*) ----
+# 手机傀儡主动长轮询取指令、回结果；云端共享网关 POST 指令同步等结果。
+# 不依赖 DSH/VPN：手机只需能连中转域名（出站长连接，如微信收消息）。
+# 鉴权：X-Puppet-Key == env PUPPET_KEY（独立密钥，与 RELAY_KEY 分开；
+# 未设 PUPPET_KEY 时回退 RELAY_KEY，方便先部署后换钥）。
+import secrets as _secrets
+
+PUPPET_KEY = os.environ.get("PUPPET_KEY", "") or RELAY_KEY
+PUPPET_CMDS = []        # [{id, payload, createdAt, deliveredAt}]
+PUPPET_RESULTS = {}     # id -> {result, ts}
+PUPPET_EVENTS = {}      # id -> asyncio.Event
+PUPPET_PHONE = {"lastSeenAt": None, "device": ""}
+
+
+def puppet_authorized(req):
+    return bool(PUPPET_KEY) and hmac.compare_digest(
+        req.headers.get("X-Puppet-Key", ""), PUPPET_KEY)
+
+
+def need_puppet_auth(req):
+    return None if puppet_authorized(req) else web.json_response(
+        {"ok": False, "error": "unauthorized"}, status=401)
+
+
+def _puppet_gc():
+    cutoff = time.time() - 600
+    PUPPET_CMDS[:] = [c for c in PUPPET_CMDS if c["createdAt"] > cutoff]
+    for cid in [k for k, v in PUPPET_RESULTS.items() if v["ts"] <= cutoff]:
+        PUPPET_RESULTS.pop(cid, None)
+        PUPPET_EVENTS.pop(cid, None)
+
+
+async def puppet_cmd(req):
+    """云端发指令：{payload, timeout_sec?} 同步等手机回结果，超时如实报。"""
+    if (r := need_puppet_auth(req)):
+        return r
+    body = await req.json()
+    payload = body.get("payload")
+    if not isinstance(payload, dict) or not payload.get("action"):
+        return web.json_response(
+            {"ok": False, "error": "payload.action 必填"}, status=400)
+    timeout = max(1, min(120, float(body.get("timeout_sec") or 30)))
+    _puppet_gc()
+    cid = _secrets.token_hex(8)
+    ev = asyncio.Event()
+    PUPPET_EVENTS[cid] = ev
+    PUPPET_CMDS.append({"id": cid, "payload": payload,
+                        "createdAt": time.time(), "deliveredAt": None})
+    try:
+        await asyncio.wait_for(ev.wait(), timeout)
+    except asyncio.TimeoutError:
+        PUPPET_CMDS[:] = [c for c in PUPPET_CMDS if c["id"] != cid]
+        PUPPET_EVENTS.pop(cid, None)
+        last = PUPPET_PHONE["lastSeenAt"]
+        return web.json_response({
+            "ok": False, "error": "手机傀儡未在超时内回结果",
+            "phone_last_seen_sec_ago": (round(time.time() - last)
+                                        if last else None)})
+    out = PUPPET_RESULTS.pop(cid, {}).get("result")
+    PUPPET_EVENTS.pop(cid, None)
+    return web.json_response({"ok": True, "result": out})
+
+
+async def puppet_poll(req):
+    """手机长轮询：?wait=25&device=xxx，有指令立刻返回，无则挂起到 wait 秒。"""
+    if (r := need_puppet_auth(req)):
+        return r
+    wait = max(0, min(55, float(req.query.get("wait", 25))))
+    PUPPET_PHONE.update(lastSeenAt=time.time(),
+                        device=req.query.get("device", "")[:64])
+    deadline = time.time() + wait
+    while True:
+        _puppet_gc()
+        cmd = next((c for c in PUPPET_CMDS if c["deliveredAt"] is None), None)
+        if cmd:
+            cmd["deliveredAt"] = time.time()
+            PUPPET_PHONE["lastSeenAt"] = time.time()
+            return web.json_response({"ok": True, "cmd": cmd})
+        if time.time() >= deadline:
+            PUPPET_PHONE["lastSeenAt"] = time.time()
+            return web.json_response({"ok": True, "cmd": None})
+        await asyncio.sleep(0.3)
+
+
+async def puppet_result(req):
+    """手机回结果：{id, result}。"""
+    if (r := need_puppet_auth(req)):
+        return r
+    body = await req.json()
+    cid = body.get("id", "")
+    PUPPET_PHONE["lastSeenAt"] = time.time()
+    PUPPET_RESULTS[cid] = {"result": body.get("result"), "ts": time.time()}
+    PUPPET_CMDS[:] = [c for c in PUPPET_CMDS if c["id"] != cid]
+    ev = PUPPET_EVENTS.get(cid)
+    if ev:
+        ev.set()
+    return web.json_response({"ok": True})
+
+
+async def puppet_status(req):
+    if (r := need_puppet_auth(req)):
+        return r
+    last = PUPPET_PHONE["lastSeenAt"]
+    return web.json_response({
+        "ok": True, "device": PUPPET_PHONE["device"],
+        "phone_last_seen_sec_ago": (round(time.time() - last)
+                                    if last else None),
+        "online": bool(last and time.time() - last < 70),
+        "pending_cmds": len([c for c in PUPPET_CMDS
+                             if c["deliveredAt"] is None])})
+
+
+app.router.add_post("/puppet/cmd", puppet_cmd)
+app.router.add_get("/puppet/poll", puppet_poll)
+app.router.add_post("/puppet/result", puppet_result)
+app.router.add_get("/puppet/status", puppet_status)
+
 if __name__ == "__main__":
     web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))

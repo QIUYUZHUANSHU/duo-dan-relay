@@ -9,3 +9,5 @@ services:
     envVars:
       - key: RELAY_KEY
         sync: false
+      - key: PUPPET_KEY
+        sync: false
